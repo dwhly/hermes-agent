@@ -264,8 +264,8 @@ async def read(connection, ref, params, *, kind):
             # The receipt and lineage reads touch state.db, so they run BEFORE the event lock (no storage
             # I/O under it: persistence.core.io_guard): ``approval.pending`` takes that lock on the loop.
             target = physical_target(authority, ref)
-            lineage = _process_lineage(authority, ref, live) if kind == 'processes' else frozenset()
-            stored = _compression_lineage(getattr(authority, 'persistence', None), target) if kind == 'subagents' else None
+            lineage = _process_lineage(authority, ref, live, poll=True) if kind == 'processes' else frozenset()
+            stored = _poll_lineage(getattr(authority, 'persistence', None), target) if kind == 'subagents' else None
             return locked_projection(authority, live, ref, partial(_project, authority, ref, params, kind, lineage, stored, target))
 
         return _while_live(authority, live, ref, run)
@@ -628,33 +628,40 @@ def _owned_by_lineage(record, target_sids, expected_db):
     return expected is not None and store_home_key(getattr(record.get('agent'), '_session_db', None)) == expected
 
 
-def _compression_lineage(db, session_id):
-    """*session_id* plus the sessions it continues by compression, walked backward so a closed sibling under a compressed parent cannot divert the walk.
+def _poll_lineage(db, session_id):
+    """Cache only list projections. Stops and transcript lookups always walk live ownership."""
+    from persistence_assembly import Persistence
+    if not session_id or not isinstance(db, Persistence):
+        return _compression_lineage(db, session_id)
+    db.require_open()
+    with _lineage_cache_lock:
+        now = _clock()
+        entries = _lineage_cache.get(db)
+        hit = entries.get(session_id) if entries is not None else None
+        if hit is not None and now - hit[0] < _LINEAGE_TTL_S:
+            entries.move_to_end(session_id)
+            return hit[1]
+    # Never hold the cache lock across storage reads. A slower miss must not replace a newer walk.
+    ids, cacheable = _persistence_lineage(db, session_id)
+    if cacheable:
+        with _lineage_cache_lock:
+            entries = _lineage_cache.setdefault(db, OrderedDict())
+            previous = entries.get(session_id)
+            if _clock() - now < _LINEAGE_TTL_S and (previous is None or previous[0] < now):
+                entries[session_id] = (now, ids)
+                entries.move_to_end(session_id)
+                while len(entries) > _LINEAGE_CACHE_MAX:
+                    entries.popitem(last=False)
+    return ids
 
-    On a ``Persistence`` handle the answer is reused for ``_LINEAGE_TTL_S`` (see ``_lineage_cache``)."""
+
+def _compression_lineage(db, session_id):
+    """Walk backward so a closed sibling under a compressed parent cannot divert the walk."""
     if not session_id:
         return frozenset()
     from persistence_assembly import Persistence
     if isinstance(db, Persistence):
-        db.require_open()  # a closed handle refuses, cached answer or not
-        now = _clock()
-        with _lineage_cache_lock:
-            entries = _lineage_cache.get(db)
-            hit = entries.get(session_id) if entries is not None else None
-            if entries is not None and hit is not None:
-                if now - hit[0] < _LINEAGE_TTL_S:
-                    entries.move_to_end(session_id)
-                    return hit[1]
-                del entries[session_id]
-        ids, cacheable = _persistence_lineage(db, session_id)
-        if cacheable:
-            with _lineage_cache_lock:
-                entries = _lineage_cache.setdefault(db, OrderedDict())
-                entries[session_id] = (now, ids)  # stamped before the walk: never younger than its reads
-                entries.move_to_end(session_id)
-                while len(entries) > _LINEAGE_CACHE_MAX:
-                    entries.popitem(last=False)
-        return ids
+        return _persistence_lineage(db, session_id)[0]
     ids, current = {session_id}, session_id
     is_child, get = getattr(db, '_is_compression_child_row', None), getattr(db, 'get_session', None)
     if callable(is_child) and callable(get):
@@ -682,7 +689,7 @@ def _persistence_lineage(db, session_id):
         current = row.parent_session_id
         ids.add(current)
         row = db.sessions.get(current)
-    return frozenset(ids), True
+    return frozenset(ids), row is not None
 
 
 def subagent_row(record):
@@ -709,7 +716,7 @@ def subagent_tail(records, subagent_id):
     return {**result, 'available': True, 'text': text, 'truncated': size > _TAIL_BYTES}
 
 
-def _process_lineage(authority, ref, live):
+def _process_lineage(authority, ref, live, *, poll=False):
     """The session's compression lineage (``_compression_lineage``, as ``subagent.list`` reads it): a
     process names the stored id it was spawned under, so a rotating compression would otherwise hide every
     process started before it. Read without the event lock; a session popped meanwhile is not_found."""
@@ -720,7 +727,8 @@ def _process_lineage(authority, ref, live):
         if authority.sessions.get(ref.session_id) is not live:
             raise AuthorityRefusal('not_found') from None
         raise
-    return _compression_lineage(authority_persistence(authority), target)
+    walk = _poll_lineage if poll else _compression_lineage
+    return walk(authority_persistence(authority), target)
 
 
 def _ownership(authority, ref, agent, records, lineage):
