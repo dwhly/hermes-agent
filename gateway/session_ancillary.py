@@ -5,9 +5,13 @@ and ``process.kill`` stop only processes ``process.list`` projects for the sessi
 reconciles only the requesting profile's MCP servers; ``file.attach`` stages for one owned session.
 """
 import asyncio
+from collections import OrderedDict
 from functools import partial
 from pathlib import Path
 import sys
+import threading
+import time
+import weakref
 
 from gateway.session_busy_controls import authorize
 from gateway.session_contract import SUBSCRIPTION_REQUIRED
@@ -20,6 +24,16 @@ _SUBAGENT_FIELDS = (
 )
 _TAIL_BYTES = 16384
 _PROCESS_TAIL_CHARS = 32768  # main's dock tail view (cli_process_dock.process_tail)
+
+# ``_compression_lineage`` answers per Persistence handle, reused for a few seconds. Every open tab polls
+# ``subagent.list`` and ``process.list`` each 1-5 s, and each poll walked the whole compression chain
+# (two session reads per hop), which kept a gateway with long-compacted sessions busy on state.db reads.
+# Weak keys: a handle's entries go with it and are never served to another handle or profile.
+_LINEAGE_TTL_S = 5.0
+_LINEAGE_CACHE_MAX = 256  # session ids per handle, least recently used dropped first
+_lineage_cache_lock = threading.Lock()
+_lineage_cache = weakref.WeakKeyDictionary()  # Persistence -> OrderedDict[session_id, (stamp, frozenset)]
+_clock = time.monotonic
 
 
 def handlers(connection):
@@ -615,18 +629,33 @@ def _owned_by_lineage(record, target_sids, expected_db):
 
 
 def _compression_lineage(db, session_id):
-    """*session_id* plus the sessions it continues by compression, walked backward so a closed sibling under a compressed parent cannot divert the walk."""
+    """*session_id* plus the sessions it continues by compression, walked backward so a closed sibling under a compressed parent cannot divert the walk.
+
+    On a ``Persistence`` handle the answer is reused for ``_LINEAGE_TTL_S`` (see ``_lineage_cache``)."""
     if not session_id:
         return frozenset()
     from persistence_assembly import Persistence
-    ids, current = {session_id}, session_id
     if isinstance(db, Persistence):
-        row = db.sessions.get(current)
-        while row and db.lineage.is_compression_child(row) and row.parent_session_id not in ids and len(ids) < 200:
-            current = row.parent_session_id
-            ids.add(current)
-            row = db.sessions.get(current)
-        return frozenset(ids)
+        db.require_open()  # a closed handle refuses, cached answer or not
+        now = _clock()
+        with _lineage_cache_lock:
+            entries = _lineage_cache.get(db)
+            hit = entries.get(session_id) if entries is not None else None
+            if entries is not None and hit is not None:
+                if now - hit[0] < _LINEAGE_TTL_S:
+                    entries.move_to_end(session_id)
+                    return hit[1]
+                del entries[session_id]
+        ids, cacheable = _persistence_lineage(db, session_id)
+        if cacheable:
+            with _lineage_cache_lock:
+                entries = _lineage_cache.setdefault(db, OrderedDict())
+                entries[session_id] = (now, ids)  # stamped before the walk: never younger than its reads
+                entries.move_to_end(session_id)
+                while len(entries) > _LINEAGE_CACHE_MAX:
+                    entries.popitem(last=False)
+        return ids
+    ids, current = {session_id}, session_id
     is_child, get = getattr(db, '_is_compression_child_row', None), getattr(db, 'get_session', None)
     if callable(is_child) and callable(get):
         row = get(current)
@@ -638,6 +667,22 @@ def _compression_lineage(db, session_id):
     lineage = getattr(db, 'get_compression_lineage', None)
     found = lineage(session_id) if callable(lineage) else None
     return frozenset(found if isinstance(found, (list, tuple)) else ()) | ids
+
+
+def _persistence_lineage(db, session_id):
+    """``(lineage, cacheable)`` read through *db*. Not cacheable when *session_id* has no row yet. A
+    compression closes the parent and publishes the continuation in one transaction, so a continuation's
+    lineage is whole from its first read, and the parent's own lineage does not change. Anything else
+    that edits an ancestor (a reopened or deleted session) shows once the entry ages out."""
+    ids, current = {session_id}, session_id
+    row = db.sessions.get(current)
+    if row is None:
+        return frozenset(ids), False
+    while row and db.lineage.is_compression_child(row) and row.parent_session_id not in ids and len(ids) < 200:
+        current = row.parent_session_id
+        ids.add(current)
+        row = db.sessions.get(current)
+    return frozenset(ids), True
 
 
 def subagent_row(record):
