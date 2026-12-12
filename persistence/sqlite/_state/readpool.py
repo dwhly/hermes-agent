@@ -77,7 +77,9 @@ _FD_HEADROOM_RESERVE = 64
 
 # The fd count is a directory listing; cache it briefly so a read burst isn't a
 # syscall per query (staleness lets through at most the ceiling's worth of opens).
-_FD_USAGE_CACHE_SECONDS = 0.25
+# Readers waiting on a full pool re-check it in a loop, and each thread that finds it expired
+# lists the directory itself; long reads still recount (``fresh``).
+_FD_USAGE_CACHE_SECONDS = 2.0
 
 _process_read_permits = threading.BoundedSemaphore(_READ_POOL_PROCESS_MAX)
 
