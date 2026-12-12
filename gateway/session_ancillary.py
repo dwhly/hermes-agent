@@ -638,7 +638,7 @@ def _poll_lineage(db, session_id):
         now = _clock()
         entries = _lineage_cache.get(db)
         hit = entries.get(session_id) if entries is not None else None
-        if hit is not None and now - hit[0] < _LINEAGE_TTL_S:
+        if entries is not None and hit is not None and now - hit[0] < _LINEAGE_TTL_S:
             entries.move_to_end(session_id)
             return hit[1]
     # Never hold the cache lock across storage reads. A slower miss must not replace a newer walk.
